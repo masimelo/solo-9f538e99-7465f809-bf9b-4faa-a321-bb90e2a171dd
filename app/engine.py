@@ -20,9 +20,12 @@ import uuid
 from pathlib import Path
 
 from .db import DB
+from .digests import (BLOCK_SIZE, DigestError, build_manifest, hash_file_with_blocks,
+                      load_digests, write_digests_durable)
+from .reader import RangeResult, UntrustedRangeError, read_verified_range
 from .simcluster import (ConflictError, DroppedResponseError, NotFoundError,
                          SimCluster)
-from .util import now_iso, sha256_file, write_json
+from .util import now_iso, write_json
 
 MAX_STEPS_PER_ADVANCE = 1000
 
@@ -36,6 +39,7 @@ class Engine:
         self.retained_root.mkdir(parents=True, exist_ok=True)
         self.db = DB(self.data_dir / "app.db")
         self._lock = threading.RLock()
+        self._digest_write_failures = 0  # 故障注入（内存态）
 
     # ---------------- 开单 ----------------
     def create_ticket(self, namespace: str, retain_pvcs: list[str], note: str | None = None) -> dict:
@@ -63,10 +67,12 @@ class Engine:
             for p in pvcs:
                 self.db.execute(
                     "INSERT INTO pvcs(ticket_id,uid,name,pv_name,size_bytes,reclaim_policy,"
-                    "selected,sha256,copy_state,delete_state) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    "selected,sha256,copy_state,delete_state,digest_state) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                     (tid, p["uid"], p["name"], p["pv_name"], p["size_bytes"],
                      p["reclaim_policy"], 1 if p["name"] in retain_pvcs else 0,
-                     p["sha256"], "pending", "pending"))
+                     p["sha256"], "pending", "pending",
+                     "pending" if p["name"] in retain_pvcs else "none"))
             return self.status(tid)
 
     # ---------------- 查询 ----------------
@@ -89,6 +95,8 @@ class Engine:
 
     def retained_items(self, tid: str) -> list[dict]:
         rdir = self.retained_root / tid
+        states = {p["name"]: p["digest_state"] for p in self.db.query(
+            "SELECT name, digest_state FROM pvcs WHERE ticket_id=?", (tid,))}
         out = []
         if rdir.exists():
             for d in sorted(rdir.iterdir()):
@@ -96,20 +104,145 @@ class Engine:
                 data = d / "data.bin"
                 if meta.exists() and data.exists():
                     m = json.loads(meta.read_text(encoding="utf-8"))
-                    out.append({**m, "data_bytes_on_disk": data.stat().st_size})
+                    out.append({**m, "digest_state": states.get(d.name),
+                                "data_bytes_on_disk": data.stat().st_size})
         return out
 
     def retained_file(self, tid: str, pvc_name: str) -> Path:
+        row = self._retained_row(tid, pvc_name)
+        d = self.retained_root / tid / row["name"]
+        path = d / "data.bin"
+        meta = d / "meta.json"
+        if not path.exists() or not meta.exists():
+            raise NotFoundError(f"工单 {tid} 的 PVC {pvc_name!r} 尚未完成留存")
+        return path
+
+    def _retained_row(self, tid: str, pvc_name: str) -> dict:
         self._ticket(tid)
         row = self.db.one(
             "SELECT * FROM pvcs WHERE ticket_id=? AND name=? AND selected=1", (tid, pvc_name))
         if not row:
             raise NotFoundError(f"工单 {tid} 中不存在选中 PVC {pvc_name!r}")
-        path = self.retained_root / tid / pvc_name / "data.bin"
-        meta = self.retained_root / tid / pvc_name / "meta.json"
-        if not path.exists() or not meta.exists():
-            raise NotFoundError(f"工单 {tid} 的 PVC {pvc_name!r} 尚未完成留存")
-        return path
+        return row
+
+    # ---------------- 区间回读（分块摘要） ----------------
+    def retained_digest_manifest(self, tid: str, pvc_name: str) -> dict:
+        """取出可用的分块摘要；旧留存首次使用时先整卷核对再补记。"""
+        with self._lock:
+            return self._ensure_digests(self._retained_row(tid, pvc_name), fault_inject=True)
+
+    def read_range(self, tid: str, pvc_name: str, start: int, end: int) -> RangeResult:
+        with self._lock:
+            row = self._retained_row(tid, pvc_name)
+            if row["copy_state"] != "verified":
+                raise ConflictError(
+                    f"PVC {pvc_name!r} 尚未完成留存校验（copy_state={row['copy_state']}），"
+                    "暂不能按区间回读")
+            manifest = self._ensure_digests(row, fault_inject=True)
+            path = self.retained_root / tid / row["name"] / "data.bin"
+            if not path.exists():
+                raise NotFoundError(f"留存副本缺失: {path}")
+            result = read_verified_range(path, manifest, start, end)
+            result.metadata.update({
+                "ticket_id": tid,
+                "pvc_name": row["name"],
+                "pvc_uid": row["uid"],
+                "block_digest_sha256": manifest["blocks_sha256"],
+            })
+            return result
+
+    def _ensure_digests(self, row: dict, *, fault_inject: bool) -> dict:
+        """确保留存副本有可信的分块摘要。
+
+        新留存：拷贝后已随整卷校验落盘；这里只读取校验。
+        旧留存（无摘要）：先核对开单时的整卷 SHA-256 与大小，相符才补记；
+        不符则标记 failed 并报“无法确认可信区段”，绝不删除源卷。
+        摘要已就绪但文件缺失/不自洽：视为元数据损坏，拒绝回读（不做隐式整卷重算），
+        需通过显式 rebuild 接口在整卷核对后重建。
+        """
+        tid = row["ticket_id"]
+        d = self.retained_root / tid / row["name"]
+        data = d / "data.bin"
+        if not data.exists():
+            raise NotFoundError(f"留存副本缺失: {data}")
+        manifest = load_digests(d, size_bytes=row["size_bytes"],
+                                whole_sha256=row["sha256"],
+                                ticket_id=tid, pvc_name=row["name"],
+                                pvc_uid=row["uid"])
+        if manifest is not None:
+            if row["digest_state"] != "ready":
+                self.db.execute(
+                    "UPDATE pvcs SET digest_state='ready' WHERE ticket_id=? AND uid=?",
+                    (tid, row["uid"]))
+            return manifest
+        if row["digest_state"] == "failed":
+            raise UntrustedRangeError(
+                f"无法确认可信区段：PVC {row['name']!r} 的分块摘要不可用，且此前整卷核对未通过")
+        if row["digest_state"] == "ready":
+            raise UntrustedRangeError(
+                f"无法确认可信区段：PVC {row['name']!r} 的摘要文件缺失或校验不自洽；"
+                f"请先调用 POST /tickets/{tid}/retained/{row['name']}/digests/rebuild 重建")
+        if fault_inject and self._digest_write_failures > 0:
+            self._digest_write_failures -= 1
+            raise DigestError("分块摘要写入失败（故障注入）：源 PVC 保留不删")
+
+        whole, blocks, size = hash_file_with_blocks(data, BLOCK_SIZE)
+        if whole != row["sha256"] or size != row["size_bytes"]:
+            self.db.execute(
+                "UPDATE pvcs SET digest_state='failed', copy_state='verified' "
+                "WHERE ticket_id=? AND uid=?", (tid, row["uid"]))
+            raise UntrustedRangeError(
+                f"无法确认可信区段：PVC {row['name']!r} 的整卷 SHA-256 与开单快照不符"
+                f"（大小 {size}/{row['size_bytes']}），不补记摘要")
+        manifest = build_manifest(
+            ticket_id=tid, pvc_name=row["name"], pvc_uid=row["uid"],
+            size_bytes=size, whole_sha256=whole, blocks=blocks, block_size=BLOCK_SIZE)
+        try:
+            write_digests_durable(d, manifest)
+        except DigestError:
+            raise
+        # 回读一遍摘要文件，确认确实存妥后才记为 ready。
+        if load_digests(d, size_bytes=row["size_bytes"], whole_sha256=row["sha256"],
+                        ticket_id=tid, pvc_name=row["name"],
+                        pvc_uid=row["uid"]) is None:
+            raise DigestError("分块摘要落盘后回读不一致")
+        self.db.execute(
+            "UPDATE pvcs SET digest_state='ready' WHERE ticket_id=? AND uid=?",
+            (tid, row["uid"]))
+        return manifest
+
+    def rebuild_digests(self, tid: str, pvc_name: str) -> dict:
+        """显式重建摘要：整卷核对开单快照后重新生成并落盘。
+
+        用于摘要文件缺失/损坏（元数据事故）或旧留存首次补记失败后的修复；
+        核对不符则 409，不生成摘要。
+        """
+        with self._lock:
+            row = self._retained_row(tid, pvc_name)
+            d = self.retained_root / tid / row["name"]
+            data = d / "data.bin"
+            if not data.exists():
+                raise NotFoundError(f"留存副本缺失: {data}")
+            whole, blocks, size = hash_file_with_blocks(data, BLOCK_SIZE)
+            if whole != row["sha256"] or size != row["size_bytes"]:
+                self.db.execute(
+                    "UPDATE pvcs SET digest_state='failed' WHERE ticket_id=? AND uid=?",
+                    (tid, row["uid"]))
+                raise UntrustedRangeError(
+                    f"无法确认可信区段：PVC {row['name']!r} 的整卷 SHA-256 与开单快照不符，"
+                    "拒绝重建摘要")
+            if not self._persist_digests(
+                    self._ticket(tid), row, data, whole=whole, blocks=blocks,
+                    size=size, notify=False):
+                raise DigestError(f"摘要重建失败：PVC {row['name']!r} 写入未完成")
+            manifest = load_digests(d, size_bytes=row["size_bytes"],
+                                    whole_sha256=row["sha256"], ticket_id=tid,
+                                    pvc_name=row["name"], pvc_uid=row["uid"])
+            if manifest is None:  # 理论上不可达，防御
+                raise DigestError("摘要重建后回读校验失败")
+            return {"ticket_id": tid, "pvc_name": row["name"],
+                    "digest_state": "ready", "block_count": manifest["block_count"],
+                    "blocks_sha256": manifest["blocks_sha256"]}
 
     def status(self, tid: str) -> dict:
         t = self._ticket(tid)
@@ -215,6 +348,24 @@ class Engine:
             return True
         if r["copy_state"] == "copied":
             return self._verify_retained(t, r)
+        if r["digest_state"] != "ready":
+            # 摘要未存妥绝不删除源 PVC：尝试补写。
+            if self._write_digests(t, r):
+                return True
+            if self._ticket(tid)["state"] == "FAILED":
+                return False
+            row = self._retained_row(tid, r["name"])
+            if row["digest_state"] == "failed":
+                # 整卷核对不符：留存副本不可信，终止本单，源 PVC 仍保留。
+                self.db.execute(
+                    "UPDATE tickets SET state='FAILED', blocked_reason=? WHERE id=?",
+                    (f"留存副本 {r['name']} 整卷 SHA-256 与开单快照不符，无法补记分块摘要；"
+                     "已中止，源 PVC 未删除", tid))
+            else:
+                self._set_blocked(
+                    tid,
+                    f"分块摘要未就绪（{r['name']}），源 PVC 保留不删；请修复后再次推进")
+            return False
         # 已验证 -> 删除源 PVC（按 PV 回收策略由模拟端处理）
         return self._send_delete(t, "pvc", r["uid"], r["name"])
 
@@ -255,19 +406,77 @@ class Engine:
         self.db.execute("UPDATE pvcs SET copy_state='copied' WHERE ticket_id=? AND uid=?",
                         (tid, r["uid"]))
 
+    def _write_digests(self, t: dict, r: dict) -> bool:
+        """为已有留存补记分块摘要：先核对开单快照的整卷 SHA-256，相符才补记。
+
+        摘要未存妥返回 False，此时源 PVC 不得删除。
+        """
+        tid = t["id"]
+        data = self.retained_root / tid / r["name"] / "data.bin"
+        if not data.exists():
+            self._set_blocked(tid, f"留存副本缺失: {data}")
+            return False
+        whole, blocks, size = hash_file_with_blocks(data, BLOCK_SIZE)
+        if whole != r["sha256"] or size != r["size_bytes"]:
+            self.db.execute(
+                "UPDATE pvcs SET digest_state='failed' WHERE ticket_id=? AND uid=?",
+                (tid, r["uid"]))
+            return False
+        return self._persist_digests(t, r, data, whole=whole, blocks=blocks, size=size)
+
+    def _persist_digests(self, t: dict, r: dict, data: Path, *, whole: str,
+                         blocks: list[str], size: int, notify: bool = True) -> bool:
+        """原子落盘摘要并回读确认；成功才把 digest_state 置为 ready。
+
+        notify=False 时不改写工单的阻塞原因（供显式 rebuild 使用，避免改动
+        DONE 工单上的状态展示）。
+        """
+        tid = t["id"]
+
+        def _fail(msg: str) -> None:
+            if notify:
+                self._set_blocked(tid, msg)
+
+        if self._digest_write_failures > 0:
+            self._digest_write_failures -= 1
+            _fail("分块摘要写入失败（故障注入）；源 PVC 保留不删")
+            return False
+        manifest = build_manifest(
+            ticket_id=tid, pvc_name=r["name"], pvc_uid=r["uid"],
+            size_bytes=size, whole_sha256=whole, blocks=blocks, block_size=BLOCK_SIZE)
+        try:
+            write_digests_durable(data.parent, manifest)
+        except DigestError as e:
+            _fail(f"{e}；源 PVC 保留不删")
+            return False
+        if load_digests(data.parent, size_bytes=r["size_bytes"],
+                        whole_sha256=r["sha256"], ticket_id=tid,
+                        pvc_name=r["name"], pvc_uid=r["uid"]) is None:
+            _fail("分块摘要落盘后回读不一致；源 PVC 保留不删")
+            return False
+        self.db.execute(
+            "UPDATE pvcs SET digest_state='ready' WHERE ticket_id=? AND uid=?",
+            (tid, r["uid"]))
+        return True
+
     def _verify_retained(self, t: dict, r: dict) -> bool:
-        """独立读回校验：只读留存目录中的副本，与开单时快照的 sha256 比对。"""
+        """独立读回校验：只读留存目录中的副本，与开单时快照的 sha256 比对；
+        同一遍有界读取顺带生成 64 KiB 分块摘要并持久化。"""
         tid = t["id"]
         dst = self.retained_root / tid / r["name"] / "data.bin"
         if not dst.exists():
             self.db.execute("UPDATE tickets SET state='FAILED', blocked_reason=? WHERE id=?",
                             (f"留存副本缺失: {dst}", tid))
             return False
-        actual = sha256_file(dst)
-        if actual != r["sha256"] or dst.stat().st_size != r["size_bytes"]:
+        whole, blocks, size = hash_file_with_blocks(dst, BLOCK_SIZE)
+        if whole != r["sha256"] or size != r["size_bytes"]:
             self.db.execute("UPDATE tickets SET state='FAILED', blocked_reason=? WHERE id=?",
                             (f"留存副本读回校验失败：{r['name']} sha256/大小与开单快照不符，"
                              "已中止（对应源 PVC 未删除）", tid))
+            return False
+        if not self._persist_digests(t, r, dst, whole=whole, blocks=blocks, size=size):
+            self._set_blocked(tid, f"分块摘要未就绪（{r['name']}），源 PVC 保留不删；"
+                                   "请修复后再次推进")
             return False
         self.db.execute("UPDATE pvcs SET copy_state='verified' WHERE ticket_id=? AND uid=?",
                         (tid, r["uid"]))
@@ -364,10 +573,40 @@ class Engine:
         self.db.execute("UPDATE tickets SET peak_bytes=MAX(peak_bytes, ?) WHERE id=?",
                         (current, t["id"]))
 
+    # ---------------- 演练用故障注入 ----------------
+    def set_fail_digest_writes(self, n: int) -> int:
+        with self._lock:
+            self._digest_write_failures = n
+            return self._digest_write_failures
+
+    def get_fail_digest_writes(self) -> dict:
+        return {"fail_digest_writes": self._digest_write_failures}
+
+    def corrupt_retained(self, tid: str, pvc_name: str, offsets: list[int]) -> dict:
+        with self._lock:
+            row = self._retained_row(tid, pvc_name)
+            res = self.sim.corrupt_retained(self.retained_root / tid / row["name"], offsets)
+            return {"ticket_id": tid, "pvc_name": row["name"], **res}
+
+    def strip_digests(self, tid: str, pvc_name: str) -> dict:
+        """演练：把一份留存副本降级为“旧留存”（移除摘要文件与摘要状态）。"""
+        with self._lock:
+            row = self._retained_row(tid, pvc_name)
+            d = self.retained_root / tid / row["name"]
+            path = d / "block-digests.json"
+            removed = path.exists()
+            path.unlink(missing_ok=True)
+            self.db.execute(
+                "UPDATE pvcs SET digest_state='legacy' WHERE ticket_id=? AND uid=?",
+                (tid, row["uid"]))
+            return {"ticket_id": tid, "pvc_name": row["name"],
+                    "digest_file_removed": removed, "digest_state": "legacy"}
+
     def reset(self) -> None:
         with self._lock:
             self.sim.reset()
             shutil.rmtree(self.retained_root, ignore_errors=True)
             self.retained_root.mkdir(parents=True, exist_ok=True)
+            self._digest_write_failures = 0
             for table in ("ops", "pvcs", "tickets"):
                 self.db.execute(f"DELETE FROM {table}")

@@ -127,6 +127,34 @@ class SimCluster:
     def pv_data_path(self, pv_name: str) -> Path:
         return self.pv_root / pv_name / "data.bin"
 
+    # ---------------- 坏块注入（作用于留存副本） ----------------
+    def corrupt_retained(self, retained_dir: Path, offsets: list[int]) -> dict:
+        """在留存副本的指定字节偏移上翻转一位，模拟介质/拷贝损坏。
+
+        返回每处实际改写的偏移与所属 64 KiB 块号，便于核对坏块定位。
+        """
+        data = Path(retained_dir) / "data.bin"
+        if not data.exists():
+            raise NotFoundError(f"留存副本不存在: {data}")
+        with self._lock:
+            size = data.stat().st_size
+            written = []
+            with open(data, "r+b") as f:
+                for off in offsets:
+                    off = int(off)
+                    if off < 0 or off >= size:
+                        raise ValueError(f"坏块注入偏移越界: {off} (size={size})")
+                    f.seek(off)
+                    b = f.read(1)
+                    f.seek(off)
+                    f.write(bytes([b[0] ^ 0xFF]))
+                    f.flush()
+                    os.fsync(f.fileno())
+                    written.append({"offset": off, "block": off // (64 * 1024)})
+            self._audit("corrupt_retained", retained_dir=str(retained_dir),
+                        offsets=written)
+            return {"offsets": written, "size_bytes": size}
+
     def cluster_dump(self) -> dict:
         pvs = []
         for pv in self.list_pvs():

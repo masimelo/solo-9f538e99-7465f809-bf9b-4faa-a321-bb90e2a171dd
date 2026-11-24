@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS pvcs (
   sha256         TEXT NOT NULL,
   copy_state     TEXT NOT NULL DEFAULT 'pending',
   delete_state   TEXT NOT NULL DEFAULT 'pending',
+  digest_state   TEXT NOT NULL DEFAULT 'legacy',
   PRIMARY KEY (ticket_id, uid)
 );
 CREATE TABLE IF NOT EXISTS ops (
@@ -54,9 +55,18 @@ class DB:
         conn = self._conn()
         try:
             conn.executescript(SCHEMA)
+            self._migrate(conn)
             conn.commit()
         finally:
             conn.close()
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        """兼容早期库：缺 digest_state 列时补上（旧留存按 legacy 处理）。"""
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(pvcs)").fetchall()}
+        if "digest_state" not in cols:
+            conn.execute(
+                "ALTER TABLE pvcs ADD COLUMN digest_state TEXT NOT NULL DEFAULT 'legacy'")
 
     def _conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=30)
